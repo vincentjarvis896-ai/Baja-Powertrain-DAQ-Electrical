@@ -1,0 +1,827 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Baja Dual RPM Telemetry Dashboard</title>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.0/chart.umd.min.js"></script>
+
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 18px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #0e1116;
+      color: #e6e6e6;
+      max-width: 1100px;
+      margin-left: auto;
+      margin-right: auto;
+    }
+
+    h1 {
+      margin: 0 0 4px 0;
+      color: #4fc3f7;
+      font-size: 24px;
+    }
+
+    .sub {
+      color: #7a8290;
+      font-size: 14px;
+      margin-bottom: 18px;
+      line-height: 1.45;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    @media (max-width: 850px) {
+      .grid,
+      .grid-3 {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .card {
+      background: #1a1f27;
+      border: 1px solid #252a35;
+      border-radius: 10px;
+      padding: 16px;
+      margin-bottom: 14px;
+    }
+
+    .label {
+      color: #7a8290;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 1.3px;
+      margin-bottom: 6px;
+    }
+
+    .big {
+      font-size: 58px;
+      line-height: 1;
+      color: #4fc3f7;
+      font-weight: 750;
+    }
+
+    .big.secondary {
+      color: #ffd166;
+    }
+
+    .big.ratio {
+      color: #6ef28a;
+    }
+
+    .unit {
+      font-size: 20px;
+      color: #7a8290;
+      font-weight: 400;
+    }
+
+    .value {
+      font-size: 20px;
+      font-weight: 500;
+    }
+
+    .small {
+      color: #7a8290;
+      font-size: 13px;
+      line-height: 1.45;
+      margin-top: 8px;
+    }
+
+    .status {
+      display: inline-block;
+      padding: 5px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      background: #252a35;
+      color: #e6e6e6;
+    }
+
+    .status.good {
+      background: #10351f;
+      color: #6ef28a;
+    }
+
+    .status.warn {
+      background: #3b2d0b;
+      color: #ffd166;
+    }
+
+    .status.bad {
+      background: #3b1010;
+      color: #ff6b6b;
+    }
+
+    .chart-wrap {
+      position: relative;
+      width: 100%;
+      height: 350px;
+    }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+
+    button {
+      border: 1px solid #343b48;
+      background: #0e1116;
+      color: #e6e6e6;
+      padding: 8px 12px;
+      border-radius: 7px;
+      cursor: pointer;
+      font-weight: 700;
+    }
+
+    button:hover {
+      background: #17202b;
+    }
+
+    button.active {
+      border-color: #4fc3f7;
+      color: #4fc3f7;
+      background: #102638;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+
+    th, td {
+      padding: 8px 6px;
+      text-align: left;
+      border-bottom: 1px solid #252a35;
+      white-space: nowrap;
+    }
+
+    th {
+      color: #7a8290;
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 1px;
+      font-weight: 600;
+    }
+
+    .table-scroll {
+      overflow-x: auto;
+    }
+
+    .sensor-a {
+      color: #4fc3f7;
+      font-weight: 700;
+    }
+
+    .sensor-b {
+      color: #ffd166;
+      font-weight: 700;
+    }
+
+    .footer {
+      color: #7a8290;
+      font-size: 12px;
+      margin: 20px 0;
+    }
+  </style>
+</head>
+
+<body>
+  <h1>Baja Dual RPM Telemetry Dashboard</h1>
+  <div class="sub">
+    Live-ish cloud dashboard reading from Supabase. Designed for two sensors:
+    <strong>Sensor A</strong> and <strong>Sensor B</strong>.
+    Updates every <span id="pollRateText">1</span> second.
+  </div>
+
+  <div class="card">
+    <div class="label">Connection</div>
+    <span id="connectionStatus" class="status warn">Starting...</span>
+    <div class="small" id="connectionDetails">Waiting for first Supabase response.</div>
+  </div>
+
+  <div class="grid-3">
+    <div class="card">
+      <div class="label">Sensor A RPM</div>
+      <div class="big">
+        <span id="sensorARpm">--</span>
+        <span class="unit">RPM</span>
+      </div>
+      <div class="small">
+        GPIO: <span id="sensorAGpio">--</span><br>
+        Count: <span id="sensorACount">--</span><br>
+        Time: <span id="sensorATime">--</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="label">Sensor B RPM</div>
+      <div class="big secondary">
+        <span id="sensorBRpm">--</span>
+        <span class="unit">RPM</span>
+      </div>
+      <div class="small">
+        GPIO: <span id="sensorBGpio">--</span><br>
+        Count: <span id="sensorBCount">--</span><br>
+        Time: <span id="sensorBTime">--</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="label">A / B Ratio</div>
+      <div class="big ratio">
+        <span id="ratioAB">--</span>
+      </div>
+      <div class="small">
+        Calculated as Sensor A RPM ÷ Sensor B RPM.<br>
+        Shows N/A when Sensor B is zero.
+      </div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <div class="label">Latest Database Update</div>
+      <div id="latestCreatedAt" class="value">--</div>
+      <div class="small">
+        This is when Supabase received the newest row.
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="label">Latest Boot / Session ID</div>
+      <div id="latestBoot" class="value" style="font-size: 15px; word-break: break-all;">--</div>
+      <div class="small">
+        Useful for separating different test runs.
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="label">Dual RPM Chart</div>
+
+    <div class="controls">
+      <button onclick="setChartLimit(30)" data-limit="30">Last 30 rows</button>
+      <button class="active" onclick="setChartLimit(120)" data-limit="120">Last 120 rows</button>
+      <button onclick="setChartLimit(300)" data-limit="300">Last 300 rows</button>
+      <button onclick="setChartLimit(600)" data-limit="600">Last 600 rows</button>
+    </div>
+
+    <div class="chart-wrap">
+      <canvas id="rpmChart"></canvas>
+    </div>
+
+    <div class="small" id="chartStatus">Waiting for data...</div>
+  </div>
+
+  <div class="card">
+    <div class="label">Cloud CSV Download</div>
+    <div class="small">
+      Downloads the rows currently loaded in this dashboard from Supabase.
+    </div>
+    <p>
+      <button onclick="downloadCsv()">Download CSV</button>
+    </p>
+  </div>
+
+  <div class="card">
+    <div class="label">Recent Samples</div>
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Sample</th>
+            <th>Sensor</th>
+            <th>GPIO</th>
+            <th>Mid UTC</th>
+            <th>RPM</th>
+            <th>Count</th>
+            <th>Window</th>
+            <th>Device</th>
+            <th>Boot ID</th>
+          </tr>
+        </thead>
+        <tbody id="sampleTable">
+          <tr>
+            <td colspan="9" style="color:#7a8290;">No data loaded yet.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="footer">
+    ESP32 dual sensors → Supabase → this dashboard.
+  </div>
+
+<script>
+  // ============================================================
+  // SUPABASE CONFIG
+  // ============================================================
+
+  const SUPABASE_URL = "https://gqondhizqtnrzjrjpdwi.supabase.co";
+  const SUPABASE_KEY = "sb_publishable_IEOsmbgxhfKQsm-xCiUUkg_OM9TBNBt";
+
+  const TABLE_NAME = "rpm_samples";
+
+  const SENSOR_A_NAME = "Sensor A";
+  const SENSOR_B_NAME = "Sensor B";
+
+  const POLL_INTERVAL_MS = 1000;
+
+  // Since two sensors produce two rows per second, 120 rows is about 60 seconds.
+  let chartLimit = 120;
+
+  let latestRows = [];
+
+  document.getElementById("pollRateText").textContent =
+    (POLL_INTERVAL_MS / 1000).toFixed(0);
+
+  // ============================================================
+  // HELPERS
+  // ============================================================
+
+  function formatNumber(value, decimals = 2) {
+    if (value === null || value === undefined || Number.isNaN(Number(value))) {
+      return "--";
+    }
+
+    return Number(value).toFixed(decimals);
+  }
+
+  function formatTime(value) {
+    if (!value) return "--";
+
+    try {
+      const d = new Date(value);
+      if (Number.isNaN(d.getTime())) return value;
+
+      // Force true UTC display instead of browser local time.
+      return d.toISOString().replace("T", " ").replace(".000Z", " UTC");
+    } catch {
+      return value;
+    }
+  }
+
+  function formatChartTime(value, fallbackSampleNum) {
+    if (value) {
+      const d = new Date(value);
+      if (!Number.isNaN(d.getTime())) {
+        // UTC HH:MM:SS for chart axis.
+        return d.toISOString().slice(11, 19);
+      }
+    }
+
+    return "#" + fallbackSampleNum;
+  }
+
+  function setStatus(type, text, details) {
+    const el = document.getElementById("connectionStatus");
+    el.className = "status " + type;
+    el.textContent = text;
+    document.getElementById("connectionDetails").textContent = details;
+  }
+
+  function getAgeSeconds(createdAt) {
+    if (!createdAt) return 999999;
+
+    const t = new Date(createdAt).getTime();
+
+    if (Number.isNaN(t)) return 999999;
+
+    return (Date.now() - t) / 1000;
+  }
+
+  function sensorClass(sensorName) {
+    if (sensorName === SENSOR_A_NAME) return "sensor-a";
+    if (sensorName === SENSOR_B_NAME) return "sensor-b";
+    return "";
+  }
+
+  function setChartLimit(limit) {
+    chartLimit = limit;
+
+    document.querySelectorAll("button[data-limit]").forEach(button => {
+      button.classList.toggle(
+        "active",
+        Number(button.dataset.limit) === limit
+      );
+    });
+
+    fetchRows();
+  }
+
+  function sortRowsNewestFirst(rows) {
+    return [...rows].sort((a, b) => {
+      const sampleA = Number(a.sample_num ?? -1);
+      const sampleB = Number(b.sample_num ?? -1);
+
+      if (sampleB !== sampleA) {
+        return sampleB - sampleA;
+      }
+
+      const createdA = new Date(a.created_at || a.mid_utc_time || 0).getTime();
+      const createdB = new Date(b.created_at || b.mid_utc_time || 0).getTime();
+
+      if (createdB !== createdA) {
+        return createdB - createdA;
+      }
+
+      const sensorA = String(a.sensor_name || "");
+      const sensorB = String(b.sensor_name || "");
+
+      return sensorA.localeCompare(sensorB);
+    });
+  }
+
+  // ============================================================
+  // CHART
+  // ============================================================
+
+  const ctx = document.getElementById("rpmChart").getContext("2d");
+
+  const rpmChart = new Chart(ctx, {
+    type: "line",
+    data: {
+      labels: [],
+      datasets: [
+        {
+          label: "Sensor A RPM",
+          data: [],
+          borderColor: "#4fc3f7",
+          backgroundColor: "rgba(79, 195, 247, 0.10)",
+          borderWidth: 2,
+          pointRadius: 1,
+          pointHoverRadius: 4,
+          tension: 0.2,
+          fill: false
+        },
+        {
+          label: "Sensor B RPM",
+          data: [],
+          borderColor: "#ffd166",
+          backgroundColor: "rgba(255, 209, 102, 0.10)",
+          borderWidth: 2,
+          pointRadius: 1,
+          pointHoverRadius: 4,
+          tension: 0.2,
+          fill: false
+        }
+      ]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      animation: false,
+      interaction: {
+        mode: "index",
+        intersect: false
+      },
+      plugins: {
+        legend: {
+          labels: {
+            color: "#e6e6e6"
+          }
+        },
+        tooltip: {
+          backgroundColor: "#12161d",
+          borderColor: "#252a35",
+          borderWidth: 1,
+          titleColor: "#e6e6e6",
+          bodyColor: "#e6e6e6",
+          callbacks: {
+            label: context => {
+              if (context.parsed.y === null || context.parsed.y === undefined) {
+                return `${context.dataset.label}: no data`;
+              }
+
+              return `${context.dataset.label}: ${context.parsed.y.toFixed(2)} RPM`;
+            }
+          }
+        }
+      },
+      scales: {
+        x: {
+          ticks: {
+            color: "#7a8290",
+            autoSkip: true,
+            maxTicksLimit: 8,
+            maxRotation: 0
+          },
+          grid: {
+            color: "#252a35"
+          }
+        },
+        y: {
+          ticks: {
+            color: "#7a8290"
+          },
+          grid: {
+            color: "#252a35"
+          },
+          title: {
+            display: true,
+            text: "RPM",
+            color: "#7a8290"
+          }
+        }
+      }
+    }
+  });
+
+  function updateChart(rowsNewestFirst) {
+    const sortedNewest = sortRowsNewestFirst(rowsNewestFirst);
+    const rowsOldestFirst = [...sortedNewest].reverse();
+
+    // Group rows by sample number so Sensor A and Sensor B align on one x-axis point.
+    const bySample = new Map();
+
+    for (const row of rowsOldestFirst) {
+      const key = Number(row.sample_num);
+
+      if (!bySample.has(key)) {
+        bySample.set(key, {
+          sampleNum: row.sample_num,
+          mid_utc_time: row.mid_utc_time,
+          sensorA: null,
+          sensorB: null
+        });
+      }
+
+      const entry = bySample.get(key);
+
+      if (row.mid_utc_time) {
+        entry.mid_utc_time = row.mid_utc_time;
+      }
+
+      if (row.sensor_name === SENSOR_A_NAME) {
+        entry.sensorA = Number(row.rpm || 0);
+      } else if (row.sensor_name === SENSOR_B_NAME) {
+        entry.sensorB = Number(row.rpm || 0);
+      }
+    }
+
+    const points = Array.from(bySample.values())
+      .sort((a, b) => Number(a.sampleNum) - Number(b.sampleNum));
+
+    rpmChart.data.labels = points.map(p =>
+      formatChartTime(p.mid_utc_time, p.sampleNum)
+    );
+
+    rpmChart.data.datasets[0].data = points.map(p => p.sensorA);
+    rpmChart.data.datasets[1].data = points.map(p => p.sensorB);
+
+    rpmChart.update("none");
+
+    document.getElementById("chartStatus").textContent =
+      `Showing ${rowsNewestFirst.length} loaded rows across ${points.length} sample cycles.`;
+  }
+
+  // ============================================================
+  // SUPABASE FETCH
+  // ============================================================
+
+  async function fetchRows() {
+    const url =
+      `${SUPABASE_URL}/rest/v1/${TABLE_NAME}` +
+      `?select=id,device_id,sensor_name,gpio_pin,sample_num,boot_id,mid_utc_time,count,window_ms,rpm,created_at` +
+      `&order=sample_num.desc` +
+      `&order=created_at.desc` +
+      `&limit=${chartLimit}`;
+
+    try {
+      const response = await fetch(url, {
+        method: "GET",
+        headers: {
+          "apikey": SUPABASE_KEY,
+          "Authorization": `Bearer ${SUPABASE_KEY}`,
+          "Content-Type": "application/json"
+        }
+      });
+
+      if (!response.ok) {
+        const errorText = await response.text();
+
+        setStatus(
+          "bad",
+          `HTTP ${response.status}`,
+          errorText || "Supabase request failed."
+        );
+
+        return;
+      }
+
+      const rowsFromSupabase = await response.json();
+      const rowsNewestFirst = sortRowsNewestFirst(rowsFromSupabase);
+
+      latestRows = rowsNewestFirst;
+
+      if (!rowsNewestFirst || rowsNewestFirst.length === 0) {
+        setStatus("warn", "Connected", "Supabase responded, but there are no rows yet.");
+        showNoRows();
+        return;
+      }
+
+      updateLatestCards(rowsNewestFirst);
+      updateTable(rowsNewestFirst);
+      updateChart(rowsNewestFirst);
+
+      const newestRow = rowsNewestFirst[0];
+      const ageSec = getAgeSeconds(newestRow.created_at);
+
+      if (ageSec <= 5) {
+        setStatus("good", "Live", `Latest database row is about ${ageSec.toFixed(1)} seconds old.`);
+      } else if (ageSec <= 30) {
+        setStatus("warn", "Delayed", `Latest database row is about ${ageSec.toFixed(1)} seconds old.`);
+      } else {
+        setStatus("bad", "Stale", `Latest database row is about ${ageSec.toFixed(1)} seconds old.`);
+      }
+
+    } catch (error) {
+      setStatus("bad", "Fetch error", error.message);
+    }
+  }
+
+  function showNoRows() {
+    document.getElementById("sensorARpm").textContent = "--";
+    document.getElementById("sensorBRpm").textContent = "--";
+    document.getElementById("ratioAB").textContent = "--";
+
+    document.getElementById("sensorAGpio").textContent = "--";
+    document.getElementById("sensorBGpio").textContent = "--";
+    document.getElementById("sensorACount").textContent = "--";
+    document.getElementById("sensorBCount").textContent = "--";
+    document.getElementById("sensorATime").textContent = "--";
+    document.getElementById("sensorBTime").textContent = "--";
+
+    document.getElementById("latestCreatedAt").textContent = "--";
+    document.getElementById("latestBoot").textContent = "--";
+
+    document.getElementById("sampleTable").innerHTML =
+      `<tr><td colspan="9" style="color:#7a8290;">No rows found.</td></tr>`;
+
+    rpmChart.data.labels = [];
+    rpmChart.data.datasets[0].data = [];
+    rpmChart.data.datasets[1].data = [];
+    rpmChart.update("none");
+
+    document.getElementById("chartStatus").textContent = "No data yet.";
+  }
+
+  function updateLatestCards(rowsNewestFirst) {
+    const sortedRows = sortRowsNewestFirst(rowsNewestFirst);
+
+    const latestA = sortedRows.find(row => row.sensor_name === SENSOR_A_NAME);
+    const latestB = sortedRows.find(row => row.sensor_name === SENSOR_B_NAME);
+
+    if (latestA) {
+      document.getElementById("sensorARpm").textContent = formatNumber(latestA.rpm, 2);
+      document.getElementById("sensorAGpio").textContent = latestA.gpio_pin ?? "--";
+      document.getElementById("sensorACount").textContent = latestA.count ?? "--";
+      document.getElementById("sensorATime").textContent = formatTime(latestA.mid_utc_time);
+    } else {
+      document.getElementById("sensorARpm").textContent = "--";
+      document.getElementById("sensorAGpio").textContent = "--";
+      document.getElementById("sensorACount").textContent = "--";
+      document.getElementById("sensorATime").textContent = "--";
+    }
+
+    if (latestB) {
+      document.getElementById("sensorBRpm").textContent = formatNumber(latestB.rpm, 2);
+      document.getElementById("sensorBGpio").textContent = latestB.gpio_pin ?? "--";
+      document.getElementById("sensorBCount").textContent = latestB.count ?? "--";
+      document.getElementById("sensorBTime").textContent = formatTime(latestB.mid_utc_time);
+    } else {
+      document.getElementById("sensorBRpm").textContent = "--";
+      document.getElementById("sensorBGpio").textContent = "--";
+      document.getElementById("sensorBCount").textContent = "--";
+      document.getElementById("sensorBTime").textContent = "--";
+    }
+
+    const rpmA = latestA ? Number(latestA.rpm) : NaN;
+    const rpmB = latestB ? Number(latestB.rpm) : NaN;
+
+    if (!Number.isNaN(rpmA) && !Number.isNaN(rpmB) && Math.abs(rpmB) > 0.01) {
+      document.getElementById("ratioAB").textContent = (rpmA / rpmB).toFixed(3);
+    } else {
+      document.getElementById("ratioAB").textContent = "N/A";
+    }
+
+    const newestRow = sortedRows[0];
+
+    document.getElementById("latestCreatedAt").textContent = formatTime(newestRow.created_at);
+    document.getElementById("latestBoot").textContent = newestRow.boot_id ?? "--";
+  }
+
+  function updateTable(rowsNewestFirst) {
+    const sortedRows = sortRowsNewestFirst(rowsNewestFirst);
+    const tbody = document.getElementById("sampleTable");
+
+    tbody.innerHTML = sortedRows.map(row => {
+      const cls = sensorClass(row.sensor_name);
+
+      return `
+        <tr>
+          <td>${row.sample_num ?? "--"}</td>
+          <td class="${cls}">${row.sensor_name ?? "--"}</td>
+          <td>${row.gpio_pin ?? "--"}</td>
+          <td>${formatTime(row.mid_utc_time)}</td>
+          <td>${formatNumber(row.rpm, 2)}</td>
+          <td>${row.count ?? "--"}</td>
+          <td>${row.window_ms ?? "--"} ms</td>
+          <td>${row.device_id ?? "--"}</td>
+          <td style="max-width:180px; overflow:hidden; text-overflow:ellipsis;">${row.boot_id ?? "--"}</td>
+        </tr>
+      `;
+    }).join("");
+  }
+
+  // ============================================================
+  // CSV DOWNLOAD
+  // ============================================================
+
+  function csvEscape(value) {
+    if (value === null || value === undefined) return "";
+
+    const str = String(value);
+
+    if (str.includes(",") || str.includes('"') || str.includes("\n")) {
+      return `"${str.replaceAll('"', '""')}"`;
+    }
+
+    return str;
+  }
+
+  function downloadCsv() {
+    if (!latestRows || latestRows.length === 0) {
+      alert("No rows loaded yet.");
+      return;
+    }
+
+    const headers = [
+      "id",
+      "device_id",
+      "sensor_name",
+      "gpio_pin",
+      "sample_num",
+      "boot_id",
+      "mid_utc_time",
+      "count",
+      "window_ms",
+      "rpm",
+      "created_at"
+    ];
+
+    const lines = [];
+    lines.push(headers.join(","));
+
+    for (const row of latestRows) {
+      lines.push(headers.map(h => csvEscape(row[h])).join(","));
+    }
+
+    const csv = lines.join("\n");
+
+    const blob = new Blob([csv], {
+      type: "text/csv;charset=utf-8;"
+    });
+
+    const url = URL.createObjectURL(blob);
+
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "dual_rpm_samples_cloud.csv";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+
+    URL.revokeObjectURL(url);
+  }
+
+  // ============================================================
+  // START
+  // ============================================================
+
+  fetchRows();
+  setInterval(fetchRows, POLL_INTERVAL_MS);
+</script>
+</body>
+</html>
