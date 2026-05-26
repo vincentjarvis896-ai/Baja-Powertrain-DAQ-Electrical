@@ -1,0 +1,1264 @@
+/*
+  ============================================================
+  UW BAJA 1-SECOND EDGE COUNT RPM + SPEED SD LOGGER + LCD
+  ============================================================
+
+  Measurement system:
+    - Count FALLING edges for 1000 ms.
+    - At the end of each 1000 ms window:
+        RPM  = count * 60 / holes_per_rev
+        km/h = RPM converted using wheel circumference
+    - Save one CSV row per second.
+    - Show phone local time, RPM, and km/h on 1602 I2C LCD.
+
+  LCD format:
+    Row 1: T:HHMMSS
+    Row 2: R:#### K:##.#
+
+  IMPORTANT SD NOTE:
+    - This code uses the built-in SD card slot.
+    - It uses SD_MMC in 1-bit mode.
+    - Do NOT wire an external SPI SD module.
+    - Do NOT use SD.h.
+    - Do NOT add CS/MOSI/MISO/SCK pins.
+
+  Encoder Sensor:
+    Signal wire -> GPIO27
+    VCC         -> Sensor supply voltage
+    GND         -> ESP32 GND
+
+  1602 I2C LCD:
+    GND -> ESP32 GND
+    VCC -> 5V usually, or 3.3V if your module supports it
+    SDA -> GPIO21
+    SCL -> GPIO22
+
+  Download Button:
+    One side -> GPIO13
+    Other    -> GND
+
+  Built-in SD Card:
+    No external wiring. Insert microSD into the built-in slot.
+
+  Important:
+    - ESP32 GPIO pins are NOT 5V tolerant.
+    - If sensor output is 5V, use a voltage divider or level shifter.
+    - Sensor GND and ESP32 GND must be connected together.
+  ============================================================
+*/
+
+#include <FS.h>
+#include <SD_MMC.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <esp_system.h>
+#include <math.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+
+// ============================================================
+// LCD CONFIG
+// ============================================================
+
+const int LCD_SDA_PIN = 21;
+const int LCD_SCL_PIN = 22;
+
+// Try 0x27 first. If the LCD only shows boxes, try 0x3F.
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// ============================================================
+// ENCODER CONFIG
+// ============================================================
+
+const int SENSOR_A_PIN = 27;
+
+const int HOLES_PER_REV = 30;
+
+const float WHEEL_DIAMETER_MM = 533.4;
+const float WHEEL_CIRCUMFERENCE_M = (WHEEL_DIAMETER_MM / 1000.0f) * 3.14159265358979323846f;
+
+const unsigned long SAMPLE_WINDOW_MS = 1000;
+
+// Ignore impossibly fast pulses.
+// 500 us with 30 holes allows up to about 4000 RPM.
+const unsigned long MIN_EDGE_PERIOD_US = 500;
+
+// Set true if your sensor is open-collector/open-drain and needs ESP32 internal pullup.
+const bool USE_INTERNAL_PULLUP = false;
+
+// ============================================================
+// INTERRUPT COUNTING
+// ============================================================
+
+volatile unsigned long windowEdgeCount = 0;
+volatile unsigned long totalEdgeCount = 0;
+volatile unsigned long lastEdgeTimeUs = 0;
+volatile unsigned long ignoredTooFastEdges = 0;
+
+// ============================================================
+// LATEST DISPLAY / LOG VALUES
+// ============================================================
+
+unsigned long sampleNumber = 0;
+
+unsigned long latestWindowCount = 0;
+float latestRpm = 0.0f;
+float latestKmh = 0.0f;
+
+unsigned long currentWindowStartMs = 0;
+
+// ============================================================
+// WIFI CONFIG
+// ============================================================
+
+const char* TRAIN_WIFI_SSID = "BajaLogger";
+const char* TRAIN_WIFI_PASSWORD = "trains>cars";
+
+WebServer server(80);
+
+enum TrainWifiMode {
+  TRAIN_WIFI_OFF,
+  TRAIN_WIFI_TIME_SYNC,
+  TRAIN_WIFI_DOWNLOAD
+};
+
+TrainWifiMode trainWifiMode = TRAIN_WIFI_OFF;
+bool serverRoutesConfigured = false;
+
+bool pendingWifiShutdown = false;
+unsigned long wifiShutdownAtMs = 0;
+const unsigned long WIFI_SHUTDOWN_DELAY_MS = 1500;
+
+// ============================================================
+// DOWNLOAD BUTTON CONFIG
+// ============================================================
+
+const int DOWNLOAD_BUTTON_PIN = 13;
+
+bool lastDownloadButtonReading = HIGH;
+bool stableDownloadButtonState = HIGH;
+unsigned long lastDownloadButtonChangeMs = 0;
+const unsigned long BUTTON_DEBOUNCE_MS = 50;
+
+// ============================================================
+// PHONE TIME SYNC
+// ============================================================
+
+bool timeSynced = false;
+int64_t syncUnixUtc = 0;
+unsigned long syncMillis = 0;
+int phoneTimezoneOffsetMinutes = 0;
+
+// ============================================================
+// BUILT-IN SD CARD SETTINGS
+// ============================================================
+
+const bool SD_MMC_1_BIT_MODE = true;
+
+String bootIdText = "";
+String csvFilename = "";
+
+bool fileRenamedWithPhoneTime = false;
+bool sdReady = false;
+
+File logFile;
+unsigned long lastFileFlushMs = 0;
+const unsigned long FILE_FLUSH_INTERVAL_MS = 2000;
+
+const char* CSV_HEADER =
+  "File,"
+  "Sample,"
+  "Unix_UTC,"
+  "Phone_Local_Time,"
+  "Time_Since_Boot_ms,"
+  "Window_Start_ms,"
+  "Window_End_ms,"
+  "Window_ms,"
+  "Falling_Edge_Count,"
+  "Total_Edge_Count,"
+  "Ignored_Too_Fast_Edges,"
+  "RPM,"
+  "kmh,"
+  "Wheel_Diameter_mm,"
+  "Wheel_Circumference_m,"
+  "Holes_Per_Rev,"
+  "SD,"
+  "WiFi_Mode";
+
+// ============================================================
+// FUNCTION DECLARATIONS
+// ============================================================
+
+String trainWifiModeName();
+void generateNewFilename();
+
+int64_t parseInt64(String s);
+int64_t estimateUnixUtcFromMillis(unsigned long rowMillis);
+String formatPhoneLocalDateTime(int64_t unixUtc);
+String formatFileSafeDateTime(int64_t unixUtc);
+String formatPhoneLocalHHMMSS(int64_t unixUtc);
+
+float rpmToKmh(float rpm);
+float calculateRpmFromCount(unsigned long count, unsigned long windowMs);
+
+void setupLcd();
+void updateLcdDisplay();
+
+bool setupSdCard();
+void closeLogFile();
+bool openLogFileAppend();
+void createNewCsvFile();
+void flushLogFileSometimes();
+
+void appendCsvRow(
+  unsigned long windowStartMs,
+  unsigned long windowEndMs,
+  unsigned long windowMs,
+  unsigned long count,
+  unsigned long totalCount,
+  unsigned long ignoredCount,
+  float rpm,
+  float kmh
+);
+
+void renameCsvWithPhoneTime();
+
+void stopTrainWifi();
+void startTrainWifiAp(TrainWifiMode mode);
+
+String htmlEscape(String input);
+String urlEncodeFileName(String filename);
+String tinyHtmlStart(String title);
+String tinyHtmlEnd();
+
+void handleRootTimeSync();
+void handleRootDownload();
+void handleRoot();
+void handleSetTime();
+void handleWifiOff();
+void streamFileDownload(String filename);
+void handleDownloadFile();
+void handleNotFound();
+void configureServerRoutesOnce();
+
+void checkDownloadButton();
+void processOneSecondSample();
+
+void IRAM_ATTR sensorAFallingEdgeISR();
+
+// ============================================================
+// TIME HELPERS
+// ============================================================
+
+int64_t parseInt64(String s) {
+  return strtoll(s.c_str(), nullptr, 10);
+}
+
+int64_t estimateUnixUtcFromMillis(unsigned long rowMillis) {
+  if (!timeSynced) {
+    return 0;
+  }
+
+  int64_t elapsedMs = (int64_t)rowMillis - (int64_t)syncMillis;
+  int64_t elapsedSeconds;
+
+  if (elapsedMs >= 0) {
+    elapsedSeconds = (elapsedMs + 500) / 1000;
+  } else {
+    elapsedSeconds = (elapsedMs - 500) / 1000;
+  }
+
+  return syncUnixUtc + elapsedSeconds;
+}
+
+String formatPhoneLocalDateTime(int64_t unixUtc) {
+  if (!timeSynced || unixUtc <= 0) {
+    return "UNSYNCED";
+  }
+
+  int64_t localUnix = unixUtc - ((int64_t)phoneTimezoneOffsetMinutes * 60LL);
+
+  time_t localTime = (time_t)localUnix;
+  struct tm timeinfo;
+
+  gmtime_r(&localTime, &timeinfo);
+
+  char buffer[25];
+  strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &timeinfo);
+
+  return String(buffer);
+}
+
+String formatFileSafeDateTime(int64_t unixUtc) {
+  if (!timeSynced || unixUtc <= 0) {
+    return "UNSYNCED";
+  }
+
+  int64_t localUnix = unixUtc - ((int64_t)phoneTimezoneOffsetMinutes * 60LL);
+
+  time_t localTime = (time_t)localUnix;
+  struct tm timeinfo;
+
+  gmtime_r(&localTime, &timeinfo);
+
+  char buffer[32];
+  strftime(buffer, sizeof(buffer), "%Y-%m-%d_%H-%M-%S", &timeinfo);
+
+  return String(buffer);
+}
+
+String formatPhoneLocalHHMMSS(int64_t unixUtc) {
+  if (!timeSynced || unixUtc <= 0) {
+    return "------";
+  }
+
+  int64_t localUnix = unixUtc - ((int64_t)phoneTimezoneOffsetMinutes * 60LL);
+
+  time_t localTime = (time_t)localUnix;
+  struct tm timeinfo;
+
+  gmtime_r(&localTime, &timeinfo);
+
+  char buffer[7];
+  strftime(buffer, sizeof(buffer), "%H%M%S", &timeinfo);
+
+  return String(buffer);
+}
+
+// ============================================================
+// SPEED / RPM HELPERS
+// ============================================================
+
+float rpmToKmh(float rpm) {
+  float metresPerMinute = rpm * WHEEL_CIRCUMFERENCE_M;
+  float metresPerHour = metresPerMinute * 60.0f;
+  float kmPerHour = metresPerHour / 1000.0f;
+
+  return kmPerHour;
+}
+
+float calculateRpmFromCount(unsigned long count, unsigned long windowMs) {
+  if (windowMs == 0) {
+    return 0.0f;
+  }
+
+  float revolutions = (float)count / (float)HOLES_PER_REV;
+  float minutes = (float)windowMs / 60000.0f;
+
+  return revolutions / minutes;
+}
+
+// ============================================================
+// LCD HELPERS
+// ============================================================
+
+void setupLcd() {
+  Wire.begin(LCD_SDA_PIN, LCD_SCL_PIN);
+
+  lcd.init();
+  lcd.backlight();
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.print("Baja Tach");
+  lcd.setCursor(0, 1);
+  lcd.print("Starting...");
+}
+
+void updateLcdDisplay() {
+  unsigned long nowMs = millis();
+  int64_t unixNow = estimateUnixUtcFromMillis(nowMs);
+  String localTimeText = formatPhoneLocalHHMMSS(unixNow);
+
+  lcd.setCursor(0, 0);
+  lcd.print("T:");
+  lcd.print(localTimeText);
+  lcd.print("        ");
+
+  lcd.setCursor(0, 1);
+
+  char line2[17];
+  snprintf(
+    line2,
+    sizeof(line2),
+    "R:%4.0f K:%5.1f",
+    latestRpm,
+    latestKmh
+  );
+
+  lcd.print(line2);
+}
+
+// ============================================================
+// BOOT FILE NAME
+// ============================================================
+
+void generateNewFilename() {
+  uint32_t bootId = esp_random();
+
+  char bootIdBuffer[16];
+  snprintf(bootIdBuffer, sizeof(bootIdBuffer), "%08lX", (unsigned long)bootId);
+
+  bootIdText = String(bootIdBuffer);
+  csvFilename = "/rpm_" + bootIdText + ".csv";
+
+  Serial.print("New boot CSV file: ");
+  Serial.println(csvFilename);
+}
+
+// ============================================================
+// BUILT-IN SD CARD
+// ============================================================
+
+bool setupSdCard() {
+  Serial.println("Mounting built-in SD card with SD_MMC...");
+
+  if (!SD_MMC.begin("/sdcard", SD_MMC_1_BIT_MODE)) {
+    Serial.println("SD_MMC mount failed.");
+    Serial.println("This code is for the built-in SD card slot using SD_MMC.");
+    return false;
+  }
+
+  uint8_t cardType = SD_MMC.cardType();
+
+  if (cardType == CARD_NONE) {
+    Serial.println("No SD card detected in built-in slot.");
+    return false;
+  }
+
+  Serial.print("SD card type: ");
+
+  if (cardType == CARD_MMC) {
+    Serial.println("MMC");
+  } else if (cardType == CARD_SD) {
+    Serial.println("SDSC");
+  } else if (cardType == CARD_SDHC) {
+    Serial.println("SDHC");
+  } else {
+    Serial.println("UNKNOWN");
+  }
+
+  uint64_t cardSizeMB = SD_MMC.cardSize() / (1024ULL * 1024ULL);
+
+  Serial.print("SD card size: ");
+  Serial.print(cardSizeMB);
+  Serial.println(" MB");
+
+  return true;
+}
+
+void closeLogFile() {
+  if (logFile) {
+    logFile.flush();
+    logFile.close();
+  }
+}
+
+bool openLogFileAppend() {
+  if (!sdReady) {
+    return false;
+  }
+
+  if (logFile) {
+    return true;
+  }
+
+  logFile = SD_MMC.open(csvFilename.c_str(), FILE_APPEND);
+
+  if (!logFile) {
+    Serial.println("Failed to open CSV for append.");
+    return false;
+  }
+
+  return true;
+}
+
+void createNewCsvFile() {
+  if (!sdReady) {
+    return;
+  }
+
+  File file = SD_MMC.open(csvFilename.c_str(), FILE_WRITE);
+
+  if (!file) {
+    Serial.println("Failed to create new CSV file.");
+    return;
+  }
+
+  file.println(CSV_HEADER);
+  file.close();
+
+  Serial.print("CSV file created: ");
+  Serial.println(csvFilename);
+}
+
+void flushLogFileSometimes() {
+  if (!logFile) {
+    return;
+  }
+
+  unsigned long now = millis();
+
+  if (now - lastFileFlushMs >= FILE_FLUSH_INTERVAL_MS) {
+    logFile.flush();
+    lastFileFlushMs = now;
+  }
+}
+
+// ============================================================
+// CSV WRITING
+// ============================================================
+
+void appendCsvRow(
+  unsigned long windowStartMs,
+  unsigned long windowEndMs,
+  unsigned long windowMs,
+  unsigned long count,
+  unsigned long totalCount,
+  unsigned long ignoredCount,
+  float rpm,
+  float kmh
+) {
+  if (!sdReady) {
+    return;
+  }
+
+  if (!openLogFileAppend()) {
+    return;
+  }
+
+  sampleNumber++;
+
+  int64_t unixUtc = estimateUnixUtcFromMillis(windowEndMs);
+
+  logFile.print(csvFilename);
+  logFile.print(",");
+
+  logFile.print(sampleNumber);
+  logFile.print(",");
+
+  if (timeSynced) {
+    logFile.print((long long)unixUtc);
+  } else {
+    logFile.print("UNSYNCED");
+  }
+  logFile.print(",");
+
+  if (timeSynced) {
+    logFile.print(formatPhoneLocalDateTime(unixUtc));
+  } else {
+    logFile.print("UNSYNCED");
+  }
+  logFile.print(",");
+
+  logFile.print(windowEndMs);
+  logFile.print(",");
+
+  logFile.print(windowStartMs);
+  logFile.print(",");
+
+  logFile.print(windowEndMs);
+  logFile.print(",");
+
+  logFile.print(windowMs);
+  logFile.print(",");
+
+  logFile.print(count);
+  logFile.print(",");
+
+  logFile.print(totalCount);
+  logFile.print(",");
+
+  logFile.print(ignoredCount);
+  logFile.print(",");
+
+  logFile.print(rpm, 2);
+  logFile.print(",");
+
+  logFile.print(kmh, 2);
+  logFile.print(",");
+
+  logFile.print(WHEEL_DIAMETER_MM, 1);
+  logFile.print(",");
+
+  logFile.print(WHEEL_CIRCUMFERENCE_M, 6);
+  logFile.print(",");
+
+  logFile.print(HOLES_PER_REV);
+  logFile.print(",");
+
+  logFile.print(sdReady ? "OK" : "NO");
+  logFile.print(",");
+
+  logFile.println(trainWifiModeName());
+
+  flushLogFileSometimes();
+}
+
+// ============================================================
+// RENAME CSV AFTER PHONE TIME SYNC
+// ============================================================
+
+void renameCsvWithPhoneTime() {
+  if (!sdReady) {
+    Serial.println("Cannot rename CSV: SD not ready.");
+    return;
+  }
+
+  if (!timeSynced) {
+    Serial.println("Cannot rename CSV: phone time not synced.");
+    return;
+  }
+
+  if (fileRenamedWithPhoneTime) {
+    return;
+  }
+
+  closeLogFile();
+
+  String dateTimeText = formatFileSafeDateTime(syncUnixUtc);
+  String newCsvFilename = "/rpm_" + dateTimeText + "_" + bootIdText + ".csv";
+
+  if (newCsvFilename == csvFilename) {
+    fileRenamedWithPhoneTime = true;
+    openLogFileAppend();
+    return;
+  }
+
+  if (SD_MMC.exists(newCsvFilename.c_str())) {
+    Serial.print("Cannot rename CSV because target exists: ");
+    Serial.println(newCsvFilename);
+    openLogFileAppend();
+    return;
+  }
+
+  Serial.print("Renaming CSV from ");
+  Serial.print(csvFilename);
+  Serial.print(" to ");
+  Serial.println(newCsvFilename);
+
+  bool renamed = SD_MMC.rename(csvFilename.c_str(), newCsvFilename.c_str());
+
+  if (renamed) {
+    csvFilename = newCsvFilename;
+    fileRenamedWithPhoneTime = true;
+
+    Serial.print("CSV renamed successfully: ");
+    Serial.println(csvFilename);
+  } else {
+    Serial.println("CSV rename failed.");
+  }
+
+  openLogFileAppend();
+}
+
+// ============================================================
+// WIFI MODE HELPERS
+// ============================================================
+
+String trainWifiModeName() {
+  if (trainWifiMode == TRAIN_WIFI_TIME_SYNC) {
+    return "TIME_SYNC";
+  }
+
+  if (trainWifiMode == TRAIN_WIFI_DOWNLOAD) {
+    return "DOWNLOAD";
+  }
+
+  return "OFF";
+}
+
+void stopTrainWifi() {
+  Serial.println();
+  Serial.println("===== TURNING TRAIN WIFI OFF =====");
+
+  server.stop();
+  WiFi.softAPdisconnect(true);
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+
+  trainWifiMode = TRAIN_WIFI_OFF;
+  pendingWifiShutdown = false;
+
+  Serial.println("Wi-Fi is now OFF.");
+  Serial.println("==================================");
+  Serial.println();
+
+  openLogFileAppend();
+}
+
+void startTrainWifiAp(TrainWifiMode mode) {
+  if (trainWifiMode != TRAIN_WIFI_OFF) {
+    Serial.println("Wi-Fi is already running.");
+    return;
+  }
+
+  if (mode == TRAIN_WIFI_DOWNLOAD) {
+    closeLogFile();
+  }
+
+  trainWifiMode = mode;
+
+  Serial.println();
+
+  if (mode == TRAIN_WIFI_TIME_SYNC) {
+    Serial.println("===== STARTING TRAIN WIFI: TIME SYNC =====");
+  } else if (mode == TRAIN_WIFI_DOWNLOAD) {
+    Serial.println("===== STARTING TRAIN WIFI: DOWNLOAD =====");
+  }
+
+  WiFi.mode(WIFI_AP);
+
+  bool apOk = WiFi.softAP(TRAIN_WIFI_SSID, TRAIN_WIFI_PASSWORD);
+
+  if (!apOk) {
+    Serial.println("Failed to start Wi-Fi AP.");
+    trainWifiMode = TRAIN_WIFI_OFF;
+    return;
+  }
+
+  IPAddress ip = WiFi.softAPIP();
+
+  Serial.print("Wi-Fi SSID: ");
+  Serial.println(TRAIN_WIFI_SSID);
+  Serial.print("Wi-Fi Password: ");
+  Serial.println(TRAIN_WIFI_PASSWORD);
+  Serial.print("Open browser to: http://");
+  Serial.println(ip);
+
+  server.begin();
+
+  Serial.println("Web server started.");
+  Serial.println("==========================================");
+  Serial.println();
+}
+
+// ============================================================
+// SMALL WEB HELPERS
+// ============================================================
+
+String htmlEscape(String input) {
+  input.replace("&", "&amp;");
+  input.replace("<", "&lt;");
+  input.replace(">", "&gt;");
+  input.replace("\"", "&quot;");
+  return input;
+}
+
+String urlEncodeFileName(String filename) {
+  filename.replace("/", "%2F");
+  filename.replace(" ", "%20");
+  filename.replace(">", "%3E");
+  return filename;
+}
+
+String tinyHtmlStart(String title) {
+  String html = "";
+  html += "<!doctype html><html><head>";
+  html += "<meta name='viewport' content='width=device-width,initial-scale=1'>";
+  html += "<title>";
+  html += title;
+  html += "</title>";
+  html += "<style>";
+  html += "body{font-family:Arial;margin:16px}";
+  html += "a,button{font-size:18px;margin:6px 0;display:block}";
+  html += "code{word-break:break-all}";
+  html += "</style>";
+  html += "</head><body>";
+  html += "<h2>";
+  html += title;
+  html += "</h2>";
+  return html;
+}
+
+String tinyHtmlEnd() {
+  return "</body></html>";
+}
+
+// ============================================================
+// WEB PAGES
+// ============================================================
+
+void handleRootTimeSync() {
+  String html = tinyHtmlStart("Baja Time Sync");
+
+  html += "<p>Phone time sync. Wi-Fi turns off after sync.</p>";
+  html += "<p>Current file:<br><code>";
+  html += htmlEscape(csvFilename);
+  html += "</code></p>";
+  html += "<p id='s'>Syncing...</p>";
+  html += "<button onclick='syncTime()'>Sync Again</button>";
+
+  html += "<script>";
+  html += "function syncTime(){";
+  html += "let u=Math.floor(Date.now()/1000);";
+  html += "let z=new Date().getTimezoneOffset();";
+  html += "fetch('/set-time?unix='+u+'&tz='+z)";
+  html += ".then(r=>r.text()).then(t=>{document.getElementById('s').innerText=t;});";
+  html += "}";
+  html += "window.onload=syncTime;";
+  html += "</script>";
+
+  html += tinyHtmlEnd();
+
+  server.send(200, "text/html", html);
+}
+
+void handleRootDownload() {
+  closeLogFile();
+
+  String html = tinyHtmlStart("Baja CSV Download");
+
+  html += "<p>Click a file to download.</p>";
+  html += "<p>Current:<br><code>";
+  html += htmlEscape(csvFilename);
+  html += "</code></p>";
+
+  html += "<hr>";
+  html += "<h3>Files</h3>";
+
+  if (!sdReady) {
+    html += "<p>SD not ready.</p>";
+  } else {
+    File root = SD_MMC.open("/");
+
+    if (!root) {
+      html += "<p>Could not open SD root.</p>";
+    } else {
+      File file = root.openNextFile();
+
+      while (file) {
+        if (!file.isDirectory()) {
+          String name = String(file.name());
+
+          if (name.endsWith(".csv")) {
+            if (!name.startsWith("/")) {
+              name = "/" + name;
+            }
+
+            html += "<a href='/download-file?file=";
+            html += urlEncodeFileName(name);
+            html += "'>";
+            html += htmlEscape(name);
+            html += "</a>";
+          }
+        }
+
+        file = root.openNextFile();
+      }
+
+      root.close();
+    }
+  }
+
+  html += "<hr>";
+  html += "<a href='/wifi-off'>Turn Wi-Fi Off</a>";
+
+  html += tinyHtmlEnd();
+
+  server.send(200, "text/html", html);
+}
+
+// ============================================================
+// WEB HANDLERS
+// ============================================================
+
+void handleRoot() {
+  if (trainWifiMode == TRAIN_WIFI_TIME_SYNC) {
+    handleRootTimeSync();
+    return;
+  }
+
+  if (trainWifiMode == TRAIN_WIFI_DOWNLOAD) {
+    handleRootDownload();
+    return;
+  }
+
+  server.send(503, "text/plain", "Wi-Fi mode is off.");
+}
+
+void handleSetTime() {
+  if (trainWifiMode != TRAIN_WIFI_TIME_SYNC) {
+    server.send(403, "text/plain", "Time sync only works in boot time-sync mode.");
+    return;
+  }
+
+  if (!server.hasArg("unix")) {
+    server.send(400, "text/plain", "Missing unix time.");
+    return;
+  }
+
+  syncUnixUtc = parseInt64(server.arg("unix"));
+  syncMillis = millis();
+  timeSynced = true;
+
+  if (server.hasArg("tz")) {
+    phoneTimezoneOffsetMinutes = server.arg("tz").toInt();
+  } else {
+    phoneTimezoneOffsetMinutes = 0;
+  }
+
+  Serial.println();
+  Serial.println("===== PHONE TIME SYNC RECEIVED =====");
+  Serial.print("Unix UTC from phone: ");
+  Serial.println((long long)syncUnixUtc);
+  Serial.print("ESP32 millis at sync: ");
+  Serial.println(syncMillis);
+  Serial.print("Phone timezone offset minutes: ");
+  Serial.println(phoneTimezoneOffsetMinutes);
+  Serial.print("Phone local time estimate: ");
+  Serial.println(formatPhoneLocalDateTime(syncUnixUtc));
+  Serial.println("====================================");
+  Serial.println();
+
+  renameCsvWithPhoneTime();
+
+  pendingWifiShutdown = true;
+  wifiShutdownAtMs = millis() + WIFI_SHUTDOWN_DELAY_MS;
+
+  updateLcdDisplay();
+
+  String response = "Synced: ";
+  response += formatPhoneLocalDateTime(syncUnixUtc);
+  response += ". Wi-Fi turning off soon.";
+
+  server.send(200, "text/plain", response);
+}
+
+void handleWifiOff() {
+  if (trainWifiMode == TRAIN_WIFI_OFF) {
+    server.send(200, "text/plain", "Wi-Fi is already off.");
+    return;
+  }
+
+  String html = tinyHtmlStart("Wi-Fi Off");
+  html += "<p>Wi-Fi turning off. Logger keeps running.</p>";
+  html += "<p>Train leaving the station...</p>";
+  html += tinyHtmlEnd();
+
+  server.send(200, "text/html", html);
+
+  pendingWifiShutdown = true;
+  wifiShutdownAtMs = millis() + WIFI_SHUTDOWN_DELAY_MS;
+
+  Serial.println("Wi-Fi off requested from web page.");
+
+  if (trainWifiMode == TRAIN_WIFI_DOWNLOAD) {
+    openLogFileAppend();
+  }
+}
+
+void streamFileDownload(String filename) {
+  if (trainWifiMode != TRAIN_WIFI_DOWNLOAD) {
+    server.send(403, "text/plain", "Downloads only work in download mode. Press GPIO13.");
+    return;
+  }
+
+  closeLogFile();
+
+  if (!sdReady) {
+    server.send(500, "text/plain", "SD card not ready.");
+    return;
+  }
+
+  if (filename.length() == 0) {
+    server.send(400, "text/plain", "Missing filename.");
+    return;
+  }
+
+  if (!filename.startsWith("/")) {
+    filename = "/" + filename;
+  }
+
+  if (filename.indexOf("..") >= 0) {
+    server.send(400, "text/plain", "Invalid file.");
+    return;
+  }
+
+  if (!filename.endsWith(".csv")) {
+    server.send(400, "text/plain", "Only .csv files can be downloaded.");
+    return;
+  }
+
+  Serial.print("Opening file for download: ");
+  Serial.println(filename);
+
+  File file = SD_MMC.open(filename.c_str(), FILE_READ);
+
+  if (!file) {
+    server.send(404, "text/plain", "File not found.");
+    return;
+  }
+
+  String downloadName = filename;
+  downloadName.replace("/", "");
+
+  WiFiClient client = server.client();
+
+  client.println("HTTP/1.1 200 OK");
+  client.println("Content-Type: text/csv");
+  client.print("Content-Disposition: attachment; filename=\"");
+  client.print(downloadName);
+  client.println("\"");
+  client.println("Connection: close");
+  client.println();
+
+  uint8_t buffer[512];
+
+  while (file.available()) {
+    size_t bytesRead = file.read(buffer, sizeof(buffer));
+    client.write(buffer, bytesRead);
+    delay(1);
+  }
+
+  file.close();
+
+  Serial.print("Finished sending file: ");
+  Serial.println(filename);
+}
+
+void handleDownloadFile() {
+  if (!server.hasArg("file")) {
+    server.send(400, "text/plain", "Missing file argument.");
+    return;
+  }
+
+  String filename = server.arg("file");
+  streamFileDownload(filename);
+}
+
+void handleNotFound() {
+  server.send(404, "text/plain", "Not found. Go to http://192.168.4.1/");
+}
+
+void configureServerRoutesOnce() {
+  if (serverRoutesConfigured) {
+    return;
+  }
+
+  server.on("/", handleRoot);
+  server.on("/set-time", handleSetTime);
+  server.on("/download-file", handleDownloadFile);
+  server.on("/wifi-off", handleWifiOff);
+  server.onNotFound(handleNotFound);
+
+  serverRoutesConfigured = true;
+}
+
+// ============================================================
+// BUTTON CHECK
+// ============================================================
+
+void checkDownloadButton() {
+  bool reading = digitalRead(DOWNLOAD_BUTTON_PIN);
+
+  if (reading != lastDownloadButtonReading) {
+    lastDownloadButtonChangeMs = millis();
+    lastDownloadButtonReading = reading;
+  }
+
+  if ((millis() - lastDownloadButtonChangeMs) > BUTTON_DEBOUNCE_MS) {
+    if (reading != stableDownloadButtonState) {
+      stableDownloadButtonState = reading;
+
+      if (stableDownloadButtonState == LOW) {
+        if (trainWifiMode == TRAIN_WIFI_OFF) {
+          startTrainWifiAp(TRAIN_WIFI_DOWNLOAD);
+        } else {
+          Serial.println("GPIO13 pressed, but Wi-Fi is already active.");
+        }
+      }
+    }
+  }
+}
+
+// ============================================================
+// SENSOR INTERRUPT
+// ============================================================
+
+void IRAM_ATTR sensorAFallingEdgeISR() {
+  unsigned long nowUs = micros();
+
+  if (lastEdgeTimeUs != 0) {
+    unsigned long edgePeriodUs = nowUs - lastEdgeTimeUs;
+
+    if (edgePeriodUs < MIN_EDGE_PERIOD_US) {
+      ignoredTooFastEdges++;
+      return;
+    }
+  }
+
+  lastEdgeTimeUs = nowUs;
+  windowEdgeCount++;
+  totalEdgeCount++;
+}
+
+// ============================================================
+// ONE-SECOND SAMPLING
+// ============================================================
+
+void processOneSecondSample() {
+  unsigned long nowMs = millis();
+  unsigned long windowMs = nowMs - currentWindowStartMs;
+
+  if (windowMs < SAMPLE_WINDOW_MS) {
+    return;
+  }
+
+  unsigned long countCopy = 0;
+  unsigned long totalCopy = 0;
+  unsigned long ignoredCopy = 0;
+
+  noInterrupts();
+  countCopy = windowEdgeCount;
+  totalCopy = totalEdgeCount;
+  ignoredCopy = ignoredTooFastEdges;
+  windowEdgeCount = 0;
+  interrupts();
+
+  unsigned long windowStartMs = currentWindowStartMs;
+  unsigned long windowEndMs = nowMs;
+
+  currentWindowStartMs = nowMs;
+
+  latestWindowCount = countCopy;
+  latestRpm = calculateRpmFromCount(countCopy, windowMs);
+  latestKmh = rpmToKmh(latestRpm);
+
+  updateLcdDisplay();
+
+  appendCsvRow(
+    windowStartMs,
+    windowEndMs,
+    windowMs,
+    countCopy,
+    totalCopy,
+    ignoredCopy,
+    latestRpm,
+    latestKmh
+  );
+
+  Serial.print("Sample ");
+  Serial.print(sampleNumber);
+  Serial.print(" | Window: ");
+  Serial.print(windowMs);
+  Serial.print(" ms");
+  Serial.print(" | Count: ");
+  Serial.print(countCopy);
+  Serial.print(" | RPM: ");
+  Serial.print(latestRpm, 2);
+  Serial.print(" | km/h: ");
+  Serial.print(latestKmh, 2);
+  Serial.print(" | Unix: ");
+
+  if (timeSynced) {
+    Serial.println((long long)estimateUnixUtcFromMillis(windowEndMs));
+  } else {
+    Serial.println("UNSYNCED");
+  }
+}
+
+// ============================================================
+// SETUP
+// ============================================================
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  setupLcd();
+
+  if (USE_INTERNAL_PULLUP) {
+    pinMode(SENSOR_A_PIN, INPUT_PULLUP);
+  } else {
+    pinMode(SENSOR_A_PIN, INPUT);
+  }
+
+  pinMode(DOWNLOAD_BUTTON_PIN, INPUT_PULLUP);
+
+  Serial.println();
+  Serial.println("===== UW BAJA 1-SECOND EDGE COUNT LOGGER =====");
+
+  Serial.println();
+  Serial.println("Encoder:");
+  Serial.print("  Signal pin: GPIO ");
+  Serial.println(SENSOR_A_PIN);
+  Serial.print("  Holes per revolution: ");
+  Serial.println(HOLES_PER_REV);
+  Serial.print("  Wheel diameter: ");
+  Serial.print(WHEEL_DIAMETER_MM, 1);
+  Serial.println(" mm");
+  Serial.print("  Wheel circumference: ");
+  Serial.print(WHEEL_CIRCUMFERENCE_M, 6);
+  Serial.println(" m");
+
+  Serial.println();
+  Serial.println("LCD:");
+  Serial.println("  SDA: GPIO21");
+  Serial.println("  SCL: GPIO22");
+  Serial.println("  Address: 0x27");
+
+  Serial.println();
+  Serial.println("Built-in SD:");
+  Serial.println("  Using SD_MMC 1-bit mode.");
+  Serial.println("  No external SD wiring needed.");
+
+  Serial.println();
+  Serial.println("Download button:");
+  Serial.print("  Button: GPIO ");
+  Serial.print(DOWNLOAD_BUTTON_PIN);
+  Serial.println(" to GND");
+
+  Serial.println();
+
+  generateNewFilename();
+
+  sdReady = setupSdCard();
+
+  if (sdReady) {
+    createNewCsvFile();
+    openLogFileAppend();
+  } else {
+    Serial.println("WARNING: SD logging disabled.");
+  }
+
+  attachInterrupt(
+    digitalPinToInterrupt(SENSOR_A_PIN),
+    sensorAFallingEdgeISR,
+    FALLING
+  );
+
+  configureServerRoutesOnce();
+
+  startTrainWifiAp(TRAIN_WIFI_TIME_SYNC);
+
+  currentWindowStartMs = millis();
+
+  lcd.clear();
+  updateLcdDisplay();
+
+  Serial.println();
+  Serial.println("Logging started.");
+  Serial.println("One CSV row will be saved every 1000 ms.");
+  Serial.println("Boot Wi-Fi is for time sync. It turns off after time is received.");
+  Serial.println("Later, press GPIO13 to start download mode.");
+  Serial.println("---------------------------------------------------");
+}
+
+// ============================================================
+// LOOP
+// ============================================================
+
+void loop() {
+  checkDownloadButton();
+
+  if (trainWifiMode != TRAIN_WIFI_OFF) {
+    server.handleClient();
+  }
+
+  if (pendingWifiShutdown && millis() >= wifiShutdownAtMs) {
+    stopTrainWifi();
+  }
+
+  processOneSecondSample();
+}
